@@ -1,0 +1,9 @@
+{
+  "name": "MockMate - AI Video Interviewer",
+  "description": "A video-based mock interview helper that uses AI to ask probing questions in real-time.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone",
+    "display-capture"
+  ]
+}
