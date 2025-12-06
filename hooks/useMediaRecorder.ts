@@ -1,3 +1,4 @@
+
 import { useState, useRef, useEffect, useCallback } from 'react';
 
 export const useMediaRecorder = (stream: MediaStream | null) => {
@@ -7,47 +8,47 @@ export const useMediaRecorder = (stream: MediaStream | null) => {
   const [isRecording, setIsRecording] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
 
+  // Clean up on unmount
   useEffect(() => {
-    if (stream && !mediaRecorderRef.current) {
-      try {
-        const recorder = new MediaRecorder(stream, {
-           mimeType: 'video/webm;codecs=vp9' 
-        });
-        
-        recorder.ondataavailable = (e) => {
-          if (e.data.size > 0) {
-            chunksRef.current.push(e.data);
-          }
-        };
-
-        recorder.onstop = () => {
-          const blob = new Blob(chunksRef.current, { type: 'video/webm' });
-          setRecordingBlob(blob);
-          chunksRef.current = [];
-          setIsPaused(false);
-        };
-
-        mediaRecorderRef.current = recorder;
-      } catch (e) {
-        console.error("MediaRecorder initialization failed", e);
+    return () => {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
       }
-    }
-  }, [stream]);
+    };
+  }, []);
 
   const startRecording = useCallback(() => {
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'inactive') {
-      mediaRecorderRef.current.start();
+    if (!stream || !stream.active) return;
+    
+    try {
+      const recorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp9' });
+      chunksRef.current = [];
+      
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) chunksRef.current.push(e.data);
+      };
+
+      recorder.onstop = () => {
+        const blob = new Blob(chunksRef.current, { type: 'video/webm' });
+        setRecordingBlob(blob);
+        chunksRef.current = [];
+        setIsRecording(false);
+        setIsPaused(false);
+      };
+
+      recorder.start(1000); // Slice every second for safety
+      mediaRecorderRef.current = recorder;
       setIsRecording(true);
       setIsPaused(false);
-      setRecordingBlob(null); // Reset previous recording
+      setRecordingBlob(null);
+    } catch (e) {
+      console.error("Failed to start recorder", e);
     }
-  }, []);
+  }, [stream]);
 
   const stopRecording = useCallback(() => {
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       mediaRecorderRef.current.stop();
-      setIsRecording(false);
-      setIsPaused(false);
     }
   }, []);
 

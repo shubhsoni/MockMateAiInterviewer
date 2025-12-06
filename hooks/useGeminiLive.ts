@@ -15,62 +15,58 @@ export const useGeminiLive = ({ config, isActive }: UseGeminiLiveProps) => {
   const [error, setError] = useState<string | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   
-  // Use refs for mutable state to avoid closure staleness in callbacks
-  const sessionPromiseRef = useRef<Promise<any> | null>(null);
+  // Refs for cleanup and stable access
+  const sessionRef = useRef<any>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
-  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
-  const sourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
-  const gainNodeRef = useRef<GainNode | null>(null);
+  const isMountedRef = useRef(true);
   
-  // Track current turns to build history
+  // Accumulate turns
   const currentModelRef = useRef<string>('');
   const currentUserRef = useRef<string>('');
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => { isMountedRef.current = false; };
+  }, []);
 
   const cleanup = useCallback(() => {
     if (processorRef.current) {
       processorRef.current.disconnect();
       processorRef.current = null;
     }
-    if (sourceRef.current) {
-      sourceRef.current.disconnect();
-      sourceRef.current = null;
-    }
-    if (gainNodeRef.current) {
-      gainNodeRef.current.disconnect();
-      gainNodeRef.current = null;
-    }
-    if (audioContextRef.current) {
+    if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
       audioContextRef.current.close();
       audioContextRef.current = null;
     }
-    if (sessionPromiseRef.current) {
-      sessionPromiseRef.current.then(session => {
-        try {
-            session.close(); 
-        } catch(e) {
-            console.warn("Session already closed");
-        }
-      });
-      sessionPromiseRef.current = null;
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach(t => t.stop());
+      streamRef.current = null;
     }
-    setIsConnected(false);
+    if (sessionRef.current) {
+      // close() is async in some SDK versions, or synchronous in others. 
+      // Wrap in try/catch for safety.
+      try { sessionRef.current.close(); } catch(e) {}
+      sessionRef.current = null;
+    }
+    if (isMountedRef.current) {
+      setIsConnected(false);
+    }
   }, []);
 
   const sendVideoFrame = useCallback((base64Data: string) => {
-    if (sessionPromiseRef.current) {
-      sessionPromiseRef.current.then(session => {
-        try {
-          session.sendRealtimeInput({ 
-            media: { 
-              mimeType: 'image/jpeg', 
-              data: base64Data 
-            } 
-          });
-        } catch (e) {
-          console.error("Error sending video frame", e);
-        }
-      });
+    if (sessionRef.current) {
+      try {
+        sessionRef.current.sendRealtimeInput({ 
+          media: { 
+            mimeType: 'image/jpeg', 
+            data: base64Data 
+          } 
+        });
+      } catch (e) {
+        console.warn("Failed to send frame", e);
+      }
     }
   }, []);
 
@@ -80,17 +76,18 @@ export const useGeminiLive = ({ config, isActive }: UseGeminiLiveProps) => {
       return;
     }
 
-    const startSession = async () => {
+    const initSession = async () => {
       try {
-        if (!process.env.API_KEY) {
-          throw new Error('API Key not found');
-        }
+        if (!process.env.API_KEY) throw new Error('API Key missing');
 
         const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
         
-        // Setup Audio Input (16kHz for Gemini)
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        mediaStreamRef.current = stream;
+        // 1. Setup Audio Input
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: {
+            channelCount: 1,
+            sampleRate: 16000,
+        }});
+        streamRef.current = stream;
         
         const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)({
           sampleRate: 16000,
@@ -98,141 +95,115 @@ export const useGeminiLive = ({ config, isActive }: UseGeminiLiveProps) => {
         audioContextRef.current = audioContext;
 
         const source = audioContext.createMediaStreamSource(stream);
-        sourceRef.current = source;
-
-        // Use ScriptProcessor for raw PCM access
         const processor = audioContext.createScriptProcessor(4096, 1, 1);
         processorRef.current = processor;
         
-        // Create a gain node with 0 gain to prevent feedback loop (hearing yourself)
-        // while still keeping the audio graph active for the ScriptProcessor
+        // Silence node to keep graph active without feedback
         const silence = audioContext.createGain();
         silence.gain.value = 0;
-        gainNodeRef.current = silence;
+        
+        source.connect(processor);
+        processor.connect(silence);
+        silence.connect(audioContext.destination);
 
-        let customQuestionsInstruction = '';
-        if (config.customQuestions && config.customQuestions.length > 0) {
-          customQuestionsInstruction = `
-          The user has specified a list of required probing questions for this interview template. 
-          You must weave these questions into the conversation naturally, ideally one every 1-2 turns, or when relevant to the candidate's previous answer.
-          
-          Required Questions:
-          ${config.customQuestions.map((q, i) => `${i+1}. ${q}`).join('\n')}
-          `;
-        }
+        // 2. Prepare System Instructions
+        const customQ = config.customQuestions?.length 
+          ? `Specific questions to ask:\n${config.customQuestions.map((q,i) => `${i+1}. ${q}`).join('\n')}` 
+          : '';
 
-        const systemInstructionText = `
-          You are an expert technical interviewer conducting a video mock interview.
-          The candidate is applying for the role of: ${config.jobRole}.
-          Job Description context: ${config.jobDescription}.
-          ${customQuestionsInstruction}
+        const systemInstruction = `
+          You are an expert technical interviewer for the role: ${config.jobRole}.
+          Context: ${config.jobDescription}.
+          ${customQ}
           
-          Your Goal:
-          1. Ask probing questions to assess both depth (technical details) and breadth (system design, soft skills).
-          2. Listen to the candidate's audio response carefully.
-          3. WATCH the video input. The candidate may share their screen to show code, diagrams, or other documents.
-          4. If they share their screen, explicitly COMMENT on what you see.
-          5. Use the visual information to assess their technical communication skills.
-          6. If their answer is shallow, follow up with a specific "Why" or "How" question.
-          7. Keep your questions concise (1-2 sentences max).
-          8. BE PATIENT. Wait for them to finish speaking before asking the next question.
-          
-          IMPORTANT: You must output AUDIO. I will be muting it and showing your text transcription to the user.
+          Guidelines:
+          - ALWAYS speak and respond in ENGLISH only. Even if the user speaks another language, reply in English.
+          - Ask ONE concise question at a time.
+          - Focus on system design, technical depth, and problem solving.
+          - Watch the video input for diagrams or code. Comment on them.
+          - If the user shares a screen, treat it as a whiteboard session.
+          - Be professional but encouraging.
         `;
 
-        // Connect to Gemini Live
-        const sessionPromise = ai.live.connect({
+        // 3. Connect to Gemini Live
+        const session = await ai.live.connect({
           model: 'gemini-2.5-flash-native-audio-preview-09-2025',
           config: {
             responseModalities: [Modality.AUDIO],
-            speechConfig: {
-              voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } }
-            },
-            // Properly format systemInstruction as a Content part to avoid protocol errors
-            systemInstruction: { parts: [{ text: systemInstructionText }] },
+            speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } } },
+            systemInstruction: { parts: [{ text: systemInstruction }] },
             outputAudioTranscription: {}, 
             inputAudioTranscription: {},
           },
           callbacks: {
             onopen: () => {
-              console.log('Gemini Live Session Opened');
-              setIsConnected(true);
-              setHistory([]);
-              
-              // Connect audio pipeline: Source -> Processor -> Silence -> Destination
-              source.connect(processor);
-              processor.connect(silence);
-              silence.connect(audioContext.destination);
-              
-              processor.onaudioprocess = (e) => {
-                const inputData = e.inputBuffer.getChannelData(0);
-                const pcmBlob = createPcmBlob(inputData);
-                
-                // Send audio chunk
-                if (sessionPromiseRef.current) {
-                  sessionPromiseRef.current.then(session => {
-                    session.sendRealtimeInput({ media: pcmBlob });
-                  });
-                }
-              };
+              if (isMountedRef.current) {
+                console.log('Session connected');
+                setIsConnected(true);
+                setHistory([]);
+              }
             },
-            onmessage: async (message: LiveServerMessage) => {
-              // Handle Output Transcription (Model)
-              if (message.serverContent?.outputTranscription) {
-                const text = message.serverContent.outputTranscription.text;
-                currentModelRef.current += text;
+            onmessage: (msg: LiveServerMessage) => {
+              if (!isMountedRef.current) return;
+
+              const { serverContent } = msg;
+              if (!serverContent) return;
+
+              if (serverContent.outputTranscription?.text) {
+                currentModelRef.current += serverContent.outputTranscription.text;
                 setCurrentPrompt(currentModelRef.current);
               }
-
-              // Handle Input Transcription (User)
-              if (message.serverContent?.inputTranscription) {
-                const text = message.serverContent.inputTranscription.text;
-                currentUserRef.current += text;
+              
+              if (serverContent.inputTranscription?.text) {
+                currentUserRef.current += serverContent.inputTranscription.text;
               }
 
-              // Handle Turn Complete
-              if (message.serverContent?.turnComplete) {
+              if (serverContent.turnComplete) {
                 if (currentUserRef.current.trim()) {
-                  setHistory(prev => [...prev, { role: 'user', text: currentUserRef.current }]);
+                   setHistory(h => [...h, { role: 'user', text: currentUserRef.current }]);
                 }
                 if (currentModelRef.current.trim()) {
-                  setHistory(prev => [...prev, { role: 'model', text: currentModelRef.current }]);
+                   setHistory(h => [...h, { role: 'model', text: currentModelRef.current }]);
                 }
-                
-                // Clear buffers
-                currentModelRef.current = '';
                 currentUserRef.current = '';
+                currentModelRef.current = '';
               }
             },
             onclose: () => {
-              console.log('Gemini Live Session Closed');
-              setIsConnected(false);
+               if (isMountedRef.current) setIsConnected(false);
             },
             onerror: (e) => {
-              console.error('Gemini Live Error', e);
-              const msg = (e as any).message || "Connection error occurred.";
-              setError(msg);
-              setIsConnected(false);
+               console.error('Session error', e);
+               if (isMountedRef.current) {
+                 setError("Connection interrupted");
+                 setIsConnected(false);
+               }
             }
           }
         });
 
-        sessionPromiseRef.current = sessionPromise;
+        sessionRef.current = session;
+
+        // 4. Start Audio Streaming
+        processor.onaudioprocess = (e) => {
+          if (!sessionRef.current) return;
+          const inputData = e.inputBuffer.getChannelData(0);
+          sessionRef.current.sendRealtimeInput({ media: createPcmBlob(inputData) });
+        };
 
       } catch (err: any) {
-        console.error("Failed to start session", err);
-        setError(err.message || "Failed to start interview session");
-        setIsConnected(false);
+        if (isMountedRef.current) {
+          console.error("Setup failed", err);
+          setError(err.message || "Failed to connect");
+          setIsConnected(false);
+        }
       }
     };
 
-    startSession();
+    initSession();
 
-    return () => {
-      cleanup();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isActive]);
+    return () => cleanup();
+  }, [isActive, config, cleanup]);
 
   return { currentPrompt, isConnected, error, history, sendVideoFrame };
 };
